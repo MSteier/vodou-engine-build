@@ -20,6 +20,7 @@ env:
   WEBENGINE_VERSION: "6.140.0"
   WEBENGINE_URL: "https://download.qt.io/official_releases/qtwebengine/6.140/6.140.0/src/qtwebengine-everywhere-src-6.140.0.tar.xz"
   WEBENGINE_MD5: "297be1af46debde1703d9c8151516d68"
+  AQT_COMMIT: "4c759852b1108cc801d8e24979136b895b5155d4"
 
 defaults:
   run:
@@ -41,18 +42,20 @@ jobs:
           $work = "$($best.Name):\w"
           New-Item -ItemType Directory -Force $work | Out-Null
           "WORK=$work" | Add-Content $env:GITHUB_ENV
-          "## Preflight" | Add-Content $env:GITHUB_STEP_SUMMARY
-          "- CPU threads: $cpu, memory: $ram GB" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "## Preflight" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- CPU threads: $cpu, memory: $ram GB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           foreach ($d in $drives) {
-            "- Drive $($d.Name): $([math]::Round($d.Free / 1GB)) GB free" | Add-Content $env:GITHUB_STEP_SUMMARY
+            "- Drive $($d.Name): $([math]::Round($d.Free / 1GB)) GB free" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           }
-          "- Working in $work" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- Working in $work" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Install build tools
         run: |
           choco install winflexbison3 gperf ninja -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw "Tool install failed" }
-          python -m pip install --disable-pip-version-check aqtinstall html5lib
+          # aqtinstall downloads official Qt. Release 3.3.0 cannot find Qt 6.11+ on
+          # Windows, so this uses the fixed code, locked to one exact commit.
+          python -m pip install --disable-pip-version-check html5lib "git+https://github.com/miurahr/aqtinstall@$env:AQT_COMMIT"
           if ($LASTEXITCODE -ne 0) { throw "Python package install failed" }
 
       - name: Check compiler and tool versions
@@ -64,9 +67,9 @@ jobs:
           $msvc = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
             Where-Object Name -match '^10\.' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
-          "- MSVC $msvc, Windows SDK $sdk" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- MSVC $msvc, Windows SDK $sdk" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           "- Node $(node --version), $(python --version), CMake $((cmake --version)[0] -replace 'cmake version ', '')" |
-            Add-Content $env:GITHUB_STEP_SUMMARY
+            Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ([version]$msvc -lt [version]"14.36") { throw "MSVC $msvc is older than 14.36" }
           if ([version]$sdk -lt [version]"10.0.26100.0") { throw "Windows SDK $sdk is older than 10.0.26100" }
           foreach ($t in 'ninja', 'gperf', 'win_bison', 'win_flex') {
@@ -80,7 +83,7 @@ jobs:
           $tool = Get-ChildItem "$env:WORK\Qt" -Recurse -Filter qt-configure-module.bat | Select-Object -First 1
           if (-not $tool) { throw "qt-configure-module.bat not found" }
           "QTBIN=$($tool.DirectoryName)" | Add-Content $env:GITHUB_ENV
-          "- Qt $env:QT_VERSION installed" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- Qt $env:QT_VERSION installed" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Download Qt WebEngine source and check it
         run: |
@@ -90,7 +93,7 @@ jobs:
           if ($md5 -ne $env:WEBENGINE_MD5) { throw "Checksum mismatch: got $md5" }
           # Recorded so the real build can check this stronger hash instead.
           $sha = (Get-FileHash "$env:WORK\src.tar.xz" -Algorithm SHA256).Hash.ToLower()
-          "- Source checksum OK (SHA-256 $sha)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- Source checksum OK (SHA-256 $sha)" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Unpack the source
         shell: cmd
@@ -117,14 +120,14 @@ jobs:
           if (-not $summary) { throw "config.summary not found" }
           $line = Select-String -Path $summary.FullName -Pattern 'Proprietary Codecs' | Select-Object -First 1
           if (-not $line -or $line.Line -notmatch 'yes') { throw "Codecs are NOT enabled: $($line.Line)" }
-          "- **MP4 codecs: ON**" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- **MP4 codecs: ON**" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Report the space left for compiling
         if: always()
         run: |
           if (-not $env:WORK) { exit 0 }
           $free = [math]::Round((Get-PSDrive $env:WORK.Substring(0, 1)).Free / 1GB)
-          "- Space left for compiling: $free GB" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- Space left for compiling: $free GB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Save the configure logs
         if: always() && env.WORK != ''
