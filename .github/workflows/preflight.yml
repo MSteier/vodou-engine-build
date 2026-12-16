@@ -57,6 +57,11 @@ jobs:
           # Windows, so this uses the fixed code, locked to one exact commit.
           python -m pip install --disable-pip-version-check html5lib "git+https://github.com/miurahr/aqtinstall@$env:AQT_COMMIT"
           if ($LASTEXITCODE -ne 0) { throw "Python package install failed" }
+          # This machine has several Pythons. Remember the one that just got
+          # html5lib, so Qt's build uses it instead of picking another.
+          $py = (python -c "import sys, html5lib; print(sys.executable)") -replace '\\', '/'
+          if (-not $py) { throw "html5lib did not install" }
+          "PYEXE=$py" | Add-Content $env:GITHUB_ENV
 
       - name: Check compiler and tool versions
         run: |
@@ -104,7 +109,8 @@ jobs:
           ren "%WORK%\qtwebengine-everywhere-src-%WEBENGINE_VERSION%" src
 
       # "Configure" checks every requirement and writes the build plan.
-      # -webengine-proprietary-codecs is the switch this project exists for.
+      # webengine_proprietary_codecs is the switch this project exists for.
+      # Release only: Qt's default here is release AND debug, twice the work.
       # Qt PDF is left out because Vodou's engine swap does not need it.
       # Rust is optional in this version, so it is off to keep the build simpler.
       - name: Configure with MP4 codecs turned on
@@ -112,12 +118,13 @@ jobs:
         run: |
           call "%VCVARS%" || exit /b 1
           mkdir "%WORK%\b" && cd /d "%WORK%\b" || exit /b 1
-          call "%QTBIN%\qt-configure-module.bat" "%WORK%\src" -webengine-proprietary-codecs -no-build-qtpdf -- -DCMAKE_BUILD_TYPE=Release -DFEATURE_webengine_rust_build=OFF
+          call "%QTBIN%\qt-cmake.bat" -G Ninja -S "%WORK%\src" -B "%WORK%\b" -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="%PYEXE%" -DFEATURE_webengine_proprietary_codecs=ON -DFEATURE_qtpdf_build=OFF -DFEATURE_webengine_rust_build=OFF
 
       - name: Confirm the codecs are on
         run: |
           $summary = Get-ChildItem "$env:WORK\b" -Recurse -Filter config.summary | Select-Object -First 1
           if (-not $summary) { throw "config.summary not found" }
+          Get-Content $summary.FullName
           $line = Select-String -Path $summary.FullName -Pattern 'Proprietary Codecs' | Select-Object -First 1
           if (-not $line -or $line.Line -notmatch 'yes') { throw "Codecs are NOT enabled: $($line.Line)" }
           "- **MP4 codecs: ON**" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
