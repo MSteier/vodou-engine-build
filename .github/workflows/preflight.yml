@@ -1,0 +1,139 @@
+# Preflight: a short test run before the real build.
+#
+# Compiling Qt WebEngine takes many hours. This checks everything that would
+# make it fail early: disk space, compiler, tools, the source download, and
+# whether the MP4 codec option really turns on. It compiles no engine code and
+# produces nothing you can install.
+name: Preflight
+
+# Runs only when someone with write access presses "Run workflow".
+on:
+  workflow_dispatch:
+
+# Read-only: this job cannot change the repository.
+permissions:
+  contents: read
+
+env:
+  # These must match Vodou's .venv (PyQt6-Qt6 and PyQt6-WebEngine-Qt6).
+  QT_VERSION: "6.12.1"
+  WEBENGINE_VERSION: "6.140.0"
+  WEBENGINE_URL: "https://download.qt.io/official_releases/qtwebengine/6.140/6.140.0/src/qtwebengine-everywhere-src-6.140.0.tar.xz"
+  WEBENGINE_MD5: "297be1af46debde1703d9c8151516d68"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  preflight:
+    # A standard runner: free for public repositories.
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - name: Look at the machine and pick the roomiest drive
+        run: |
+          $cpu = (Get-CimInstance Win32_Processor | Measure-Object NumberOfLogicalProcessors -Sum).Sum
+          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object Free
+          $best = $drives | Sort-Object Free -Descending | Select-Object -First 1
+          # Short folder name on purpose: Chromium has very long file paths.
+          $work = "$($best.Name):\w"
+          New-Item -ItemType Directory -Force $work | Out-Null
+          "WORK=$work" | Add-Content $env:GITHUB_ENV
+          "## Preflight" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- CPU threads: $cpu, memory: $ram GB" | Add-Content $env:GITHUB_STEP_SUMMARY
+          foreach ($d in $drives) {
+            "- Drive $($d.Name): $([math]::Round($d.Free / 1GB)) GB free" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+          "- Working in $work" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Install build tools
+        run: |
+          choco install winflexbison3 gperf ninja -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Tool install failed" }
+          python -m pip install --disable-pip-version-check aqtinstall html5lib
+          if ($LASTEXITCODE -ne 0) { throw "Python package install failed" }
+
+      - name: Check compiler and tool versions
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools not found" }
+          "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" | Add-Content $env:GITHUB_ENV
+          $msvc = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
+            Where-Object Name -match '^10\.' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
+          "- MSVC $msvc, Windows SDK $sdk" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "- Node $(node --version), $(python --version), CMake $((cmake --version)[0] -replace 'cmake version ', '')" |
+            Add-Content $env:GITHUB_STEP_SUMMARY
+          if ([version]$msvc -lt [version]"14.36") { throw "MSVC $msvc is older than 14.36" }
+          if ([version]$sdk -lt [version]"10.0.26100.0") { throw "Windows SDK $sdk is older than 10.0.26100" }
+          foreach ($t in 'ninja', 'gperf', 'win_bison', 'win_flex') {
+            if (-not (Get-Command $t -ErrorAction SilentlyContinue)) { throw "$t is missing" }
+          }
+
+      - name: Install the matching official Qt
+        run: |
+          python -m aqt install-qt windows desktop $env:QT_VERSION win64_msvc2022_64 --outputdir "$env:WORK\Qt" -m qtwebchannel qtpositioning
+          if ($LASTEXITCODE -ne 0) { throw "Qt $env:QT_VERSION install failed" }
+          $tool = Get-ChildItem "$env:WORK\Qt" -Recurse -Filter qt-configure-module.bat | Select-Object -First 1
+          if (-not $tool) { throw "qt-configure-module.bat not found" }
+          "QTBIN=$($tool.DirectoryName)" | Add-Content $env:GITHUB_ENV
+          "- Qt $env:QT_VERSION installed" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Download Qt WebEngine source and check it
+        run: |
+          curl.exe --fail --location --retry 5 --output "$env:WORK\src.tar.xz" $env:WEBENGINE_URL
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          $md5 = (Get-FileHash "$env:WORK\src.tar.xz" -Algorithm MD5).Hash.ToLower()
+          if ($md5 -ne $env:WEBENGINE_MD5) { throw "Checksum mismatch: got $md5" }
+          # Recorded so the real build can check this stronger hash instead.
+          $sha = (Get-FileHash "$env:WORK\src.tar.xz" -Algorithm SHA256).Hash.ToLower()
+          "- Source checksum OK (SHA-256 $sha)" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Unpack the source
+        shell: cmd
+        run: |
+          7z x "%WORK%\src.tar.xz" -so | 7z x -si -ttar -o"%WORK%" -y > nul
+          if errorlevel 1 exit /b 1
+          del "%WORK%\src.tar.xz"
+          ren "%WORK%\qtwebengine-everywhere-src-%WEBENGINE_VERSION%" src
+
+      # "Configure" checks every requirement and writes the build plan.
+      # -webengine-proprietary-codecs is the switch this project exists for.
+      # Qt PDF is left out because Vodou's engine swap does not need it.
+      # Rust is optional in this version, so it is off to keep the build simpler.
+      - name: Configure with MP4 codecs turned on
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          mkdir "%WORK%\b" && cd /d "%WORK%\b" || exit /b 1
+          call "%QTBIN%\qt-configure-module.bat" "%WORK%\src" -webengine-proprietary-codecs -no-build-qtpdf -- -DCMAKE_BUILD_TYPE=Release -DFEATURE_webengine_rust_build=OFF
+
+      - name: Confirm the codecs are on
+        run: |
+          $summary = Get-ChildItem "$env:WORK\b" -Recurse -Filter config.summary | Select-Object -First 1
+          if (-not $summary) { throw "config.summary not found" }
+          $line = Select-String -Path $summary.FullName -Pattern 'Proprietary Codecs' | Select-Object -First 1
+          if (-not $line -or $line.Line -notmatch 'yes') { throw "Codecs are NOT enabled: $($line.Line)" }
+          "- **MP4 codecs: ON**" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Report the space left for compiling
+        if: always()
+        run: |
+          if (-not $env:WORK) { exit 0 }
+          $free = [math]::Round((Get-PSDrive $env:WORK.Substring(0, 1)).Free / 1GB)
+          "- Space left for compiling: $free GB" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Save the configure logs
+        if: always() && env.WORK != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preflight-logs
+          path: |
+            ${{ env.WORK }}/b/**/config.summary
+            ${{ env.WORK }}/b/CMakeCache.txt
+            ${{ env.WORK }}/b/**/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 3
