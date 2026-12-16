@@ -19,7 +19,12 @@ then crash.
 
 - **Preflight**: a short test run. It checks disk space, the compiler, the
   source download, and that the codec option turns on. Run this first.
-- **Build**: not written yet. It comes after Preflight passes.
+- **Build engine**: the real build. It compiles in stages of up to 6 hours,
+  then checks on a fresh machine that an MP4 plays. Expect about a day.
+
+Build engine needs one repository secret, `ENGINE_PASSWORD` (**Settings** →
+**Secrets and variables** → **Actions**). It locks everything the build saves,
+because files in a public repository can be downloaded by other people.
 
 To run one: **Actions** → pick the workflow → **Run workflow**.
 

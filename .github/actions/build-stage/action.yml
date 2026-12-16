@@ -1,0 +1,188 @@
+# One stage of the build. The first stage sets everything up. Later stages
+# unlock what the previous one saved and carry on from there.
+name: Build stage
+description: Compile Qt WebEngine for a few hours, then save or package it
+inputs:
+  stage:
+    description: Stage number, starting at 1
+    required: true
+  password:
+    description: Locks the saved files, because this repository is public
+    required: true
+outputs:
+  done:
+    description: "'true' once the engine is completely built"
+    value: ${{ steps.compile.outputs.done }}
+
+runs:
+  using: composite
+  steps:
+    - name: Start the clock and check the basics
+      shell: pwsh
+      env:
+        ENGINE_PASSWORD: ${{ inputs.password }}
+      run: |
+        if (-not $env:ENGINE_PASSWORD) {
+          throw "Add a repository secret named ENGINE_PASSWORD first: Settings > Secrets and variables > Actions"
+        }
+        # GitHub stops a job at 6 hours. Stop compiling at 4 h 45 min, which
+        # leaves over an hour to compress and save the work.
+        "STOP_AT=$([datetimeoffset]::UtcNow.AddMinutes(285).ToString('o'))" | Add-Content $env:GITHUB_ENV
+        # Every stage must use the same folder, so it is fixed here.
+        "WORK=D:\w" | Add-Content $env:GITHUB_ENV
+        New-Item -ItemType Directory -Force D:\w | Out-Null
+        $free = [math]::Round((Get-PSDrive D).Free / 1GB)
+        "### Stage ${{ inputs.stage }}" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+        "- Free space at start: $free GB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+        if ($free -lt 100) { throw "Not enough disk space" }
+
+    - name: Install build tools
+      shell: pwsh
+      run: |
+        choco install winflexbison3 gperf ninja -y --no-progress
+        if ($LASTEXITCODE -ne 0) { throw "Tool install failed" }
+        python -m pip install --disable-pip-version-check html5lib "git+https://github.com/miurahr/aqtinstall@$env:AQT_COMMIT"
+        if ($LASTEXITCODE -ne 0) { throw "Python package install failed" }
+        $py = (python -c "import sys, html5lib; print(sys.executable)") -replace '\\', '/'
+        if (-not $py) { throw "html5lib did not install" }
+        "PYEXE=$py" | Add-Content $env:GITHUB_ENV
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $vs) { throw "Visual Studio C++ tools not found" }
+        "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" | Add-Content $env:GITHUB_ENV
+        # A fingerprint of the tools. Stages must match, or the pieces won't fit.
+        $msvc = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+        $sdk = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory).Name -join ','
+        "TOOLS=msvc $msvc | sdk $sdk | python $py" | Add-Content $env:GITHUB_ENV
+
+    - name: Download the engine source and check it
+      shell: pwsh
+      run: |
+        curl.exe --fail --silent --show-error --location --retry 5 --output "$env:WORK\src.tar.xz" $env:WEBENGINE_URL
+        if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+        $sha = (Get-FileHash "$env:WORK\src.tar.xz" -Algorithm SHA256).Hash.ToLower()
+        if ($sha -ne $env:WEBENGINE_SHA256) { throw "Checksum mismatch: got $sha" }
+
+    # Unpacking keeps each file's original date, so a later stage does not
+    # mistake the fresh copy for changed code and rebuild everything.
+    - name: Unpack the source
+      shell: cmd
+      run: |
+        7z x "%WORK%\src.tar.xz" -so | 7z x -si -ttar -o"%WORK%" -y > nul
+        if errorlevel 1 exit /b 1
+        del "%WORK%\src.tar.xz"
+        ren "%WORK%\qtwebengine-everywhere-src-%WEBENGINE_VERSION%" src
+
+    - name: Set up a new build
+      if: inputs.stage == '1'
+      shell: pwsh
+      run: |
+        python -m aqt install-qt windows desktop $env:QT_VERSION win64_msvc2022_64 --outputdir "$env:WORK\Qt" -m qtwebchannel qtpositioning
+        if ($LASTEXITCODE -ne 0) { throw "Qt $env:QT_VERSION install failed" }
+        New-Item -ItemType Directory -Force "$env:WORK\b" | Out-Null
+        Set-Content "$env:WORK\b\tools.txt" $env:TOOLS
+
+    # Same settings that passed Preflight, plus: leave out the test driver and
+    # the parts list (SBOM), and use 4 compile jobs so memory does not run out.
+    - name: Configure with MP4 codecs turned on
+      if: inputs.stage == '1'
+      shell: cmd
+      env:
+        NINJAFLAGS: -j4
+      run: |
+        call "%VCVARS%" || exit /b 1
+        call "%WORK%\Qt\%QT_VERSION%\msvc2022_64\bin\qt-cmake.bat" -G Ninja -S "%WORK%\src" -B "%WORK%\b" -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="%PYEXE%" -DFEATURE_webengine_proprietary_codecs=ON -DFEATURE_qtpdf_build=OFF -DFEATURE_webengine_rust_build=OFF -DFEATURE_webenginedriver=OFF -DQT_GENERATE_SBOM=OFF || exit /b 1
+        findstr /C:"Proprietary Codecs" "%WORK%\b\config.summary" | findstr /C:"yes"
+        if errorlevel 1 (echo MP4 codecs are NOT enabled & exit /b 1)
+
+    - name: Get the previous stage's work
+      if: inputs.stage != '1'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: build-state
+        path: D:\state
+
+    - name: Unlock the previous stage's work
+      if: inputs.stage != '1'
+      shell: pwsh
+      env:
+        ENGINE_PASSWORD: ${{ inputs.password }}
+      run: |
+        7z x D:\state\state.7z "-o$env:WORK" "-p$env:ENGINE_PASSWORD" -y -bso0 -bsp0
+        if ($LASTEXITCODE -ne 0) { throw "Could not unlock the saved build" }
+        Remove-Item -Recurse -Force D:\state
+        $before = (Get-Content "$env:WORK\b\tools.txt").Trim()
+        if ($before -ne $env:TOOLS) {
+          throw "GitHub updated its build tools mid-build. Start a new build.`nBefore: $before`nNow:    $env:TOOLS"
+        }
+
+    - name: Compile
+      id: compile
+      shell: cmd
+      env:
+        NINJAFLAGS: -j4
+      run: |
+        call "%VCVARS%" || exit /b 1
+        pwsh -NoProfile -File "%GITHUB_WORKSPACE%\scripts\compile.ps1" -BuildDir "%WORK%\b" -StopAt "%STOP_AT%"
+
+    - name: Report
+      if: always()
+      shell: pwsh
+      run: |
+        $free = [math]::Round((Get-PSDrive D).Free / 1GB)
+        "- Finished compiling: ${{ steps.compile.outputs.done }}" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+        "- Free space at end: $free GB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+    - name: Lock and compress the work so far
+      if: steps.compile.outputs.done == 'false'
+      shell: pwsh
+      env:
+        ENGINE_PASSWORD: ${{ inputs.password }}
+      run: |
+        # Background helpers can keep files open after the compiler stops.
+        Get-Process mspdbsrv, vctip, cl, link, ninja -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force D:\state | Out-Null
+        Push-Location $env:WORK
+        7z a -t7z -mx1 -mhe=on "-p$env:ENGINE_PASSWORD" D:\state\state.7z b Qt -bso0 -bsp0
+        if ($LASTEXITCODE -ne 0) { throw "Could not save the build" }
+        Pop-Location
+        $size = [math]::Round((Get-Item D:\state\state.7z).Length / 1GB, 1)
+        "- Saved work: $size GB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+    - name: Save the work for the next stage
+      if: steps.compile.outputs.done == 'false'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: build-state
+        path: D:\state\state.7z
+        compression-level: 0
+        overwrite: true
+        retention-days: 2
+
+    - name: Package and lock the finished engine
+      if: steps.compile.outputs.done == 'true'
+      shell: pwsh
+      env:
+        ENGINE_PASSWORD: ${{ inputs.password }}
+      run: |
+        cmake --install "$env:WORK\b" --prefix "$env:WORK\out"
+        if ($LASTEXITCODE -ne 0) { throw "Install step failed" }
+        python -m pip download --disable-pip-version-check --no-deps -d "$env:WORK\wheel" "PyQt6-WebEngine-Qt6==$env:WEBENGINE_VERSION"
+        if ($LASTEXITCODE -ne 0) { throw "Could not get the official package" }
+        $wheel = (Get-ChildItem "$env:WORK\wheel\*.whl" | Select-Object -First 1).FullName
+        python "$env:GITHUB_WORKSPACE\scripts\package_engine.py" "$env:WORK\out" $wheel "$env:WORK\engine"
+        if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }
+        Push-Location "$env:WORK\engine"
+        7z a -t7z -mx5 -mhe=on "-p$env:ENGINE_PASSWORD" "$env:WORK\vodou-engine.7z" * -bso0 -bsp0
+        if ($LASTEXITCODE -ne 0) { throw "Could not lock the engine" }
+        Pop-Location
+
+    - name: Hand over the finished engine
+      if: steps.compile.outputs.done == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: vodou-engine
+        path: D:\w\vodou-engine.7z
+        compression-level: 0
+        overwrite: true
+        retention-days: 3
