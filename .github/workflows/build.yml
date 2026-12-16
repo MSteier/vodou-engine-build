@@ -1,0 +1,200 @@
+# Builds Qt WebEngine with MP4 support for Vodou.
+#
+# The full compile takes about 20 hours and GitHub stops a job at 6, so the
+# work is split into stages. Each stage picks up where the last one stopped.
+# Stages that are not needed are skipped. The last job checks that the finished
+# engine really plays an MP4.
+#
+# Needs one repository secret, ENGINE_PASSWORD. This repository is public, so
+# everything saved here is locked with it.
+name: Build engine
+
+# Runs only when someone with write access presses "Run workflow".
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One build at a time.
+concurrency:
+  group: build-engine
+
+env:
+  # These must match Vodou's .venv.
+  QT_VERSION: "6.12.1"
+  WEBENGINE_VERSION: "6.140.0"
+  PYQT_WEBENGINE_VERSION: "6.140.1"
+  WEBENGINE_URL: "https://download.qt.io/official_releases/qtwebengine/6.140/6.140.0/src/qtwebengine-everywhere-src-6.140.0.tar.xz"
+  WEBENGINE_SHA256: "82352854a1d01dfe6abeefaf023554e4722c1d7df48ba3ce0078f6c0a9c7e1a3"
+  AQT_COMMIT: "4c759852b1108cc801d8e24979136b895b5155d4"
+
+jobs:
+  stage1:
+    name: Stage 1
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "1"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  stage2:
+    name: Stage 2
+    needs: stage1
+    if: needs.stage1.outputs.done == 'false'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "2"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  stage3:
+    name: Stage 3
+    needs: stage2
+    if: needs.stage2.outputs.done == 'false'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "3"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  stage4:
+    name: Stage 4
+    needs: stage3
+    if: needs.stage3.outputs.done == 'false'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "4"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  stage5:
+    name: Stage 5
+    needs: stage4
+    if: needs.stage4.outputs.done == 'false'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "5"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  stage6:
+    name: Stage 6
+    needs: stage5
+    if: needs.stage5.outputs.done == 'false'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "6"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  stage7:
+    name: Stage 7
+    needs: stage6
+    if: needs.stage6.outputs.done == 'false'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        uses: ./.github/actions/build-stage
+        with:
+          stage: "7"
+          password: ${{ secrets.ENGINE_PASSWORD }}
+
+  # A fresh machine with the same Python packages Vodou uses.
+  verify:
+    name: Check that MP4 plays
+    needs: [stage1, stage2, stage3, stage4, stage5, stage6, stage7]
+    if: >-
+      !cancelled() && (
+      needs.stage1.outputs.done == 'true' ||
+      needs.stage2.outputs.done == 'true' ||
+      needs.stage3.outputs.done == 'true' ||
+      needs.stage4.outputs.done == 'true' ||
+      needs.stage5.outputs.done == 'true' ||
+      needs.stage6.outputs.done == 'true' ||
+      needs.stage7.outputs.done == 'true')
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vodou-engine
+          path: engine
+      - name: Install standard PyQt6
+        run: |
+          python -m venv venv
+          venv\Scripts\python -m pip install --disable-pip-version-check "PyQt6==$env:QT_VERSION" "PyQt6-Qt6==$env:QT_VERSION" "PyQt6-WebEngine==$env:PYQT_WEBENGINE_VERSION" "PyQt6-WebEngine-Qt6==$env:WEBENGINE_VERSION" imageio-ffmpeg
+          if ($LASTEXITCODE -ne 0) { throw "Install failed" }
+      - name: Standard engine should NOT play MP4
+        run: venv\Scripts\python scripts\verify_engine.py --stock
+      - name: Swap in our engine
+        env:
+          ENGINE_PASSWORD: ${{ secrets.ENGINE_PASSWORD }}
+        run: |
+          7z x engine\vodou-engine.7z -ovenv\Lib\site-packages\PyQt6\Qt6 "-p$env:ENGINE_PASSWORD" -y -bso0 -bsp0
+          if ($LASTEXITCODE -ne 0) { throw "Could not unlock the engine" }
+      - name: Our engine should play MP4
+        run: |
+          venv\Scripts\python scripts\verify_engine.py
+          if ($LASTEXITCODE -ne 0) { throw "MP4 did not play" }
+          "## MP4 playback works" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
